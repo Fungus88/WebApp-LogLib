@@ -1,6 +1,5 @@
 <?php
-// inc/db.php — Connect using session credentials; auto-create DB + table.
-// Requires session_start() before including.
+// inc/db.php — Connect using session credentials; auto-create DB, table, and indexes.
 
 define('APP_DB_NAME',    'netm_logs_db');
 define('APP_TABLE_NAME', 'netm_logs');
@@ -9,11 +8,8 @@ $db_host = $_SESSION['db_host'] ?? '';
 $db_user = $_SESSION['db_user'] ?? '';
 $db_pass = $_SESSION['db_pass'] ?? '';
 
-// Keep session in sync so the topbar and netmiko_stream.php always see the right name.
 $_SESSION['db_name'] = APP_DB_NAME;
 
-// Step 1: Connect without selecting a database.
-// try/catch required for PHP 8.1+ where mysqli throws exceptions even with @.
 try {
     $conn = mysqli_connect($db_host, $db_user, $db_pass);
 } catch (Exception $e) {
@@ -27,7 +23,6 @@ if (!$conn) {
 
 mysqli_set_charset($conn, 'utf8mb4');
 
-// Step 2: Create database if it does not exist
 if (!mysqli_query($conn, "CREATE DATABASE IF NOT EXISTS `" . APP_DB_NAME . "` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")) {
     $errmsg = urlencode(mysqli_error($conn));
     session_destroy();
@@ -35,14 +30,12 @@ if (!mysqli_query($conn, "CREATE DATABASE IF NOT EXISTS `" . APP_DB_NAME . "` CH
     exit;
 }
 
-// Step 3: Select the database
 if (!mysqli_select_db($conn, APP_DB_NAME)) {
     session_destroy();
     header('Location: login.php?err=conn');
     exit;
 }
 
-// Step 4: Create netm_logs table if it does not exist
 $create_table_sql = "
 CREATE TABLE IF NOT EXISTS `" . APP_TABLE_NAME . "` (
     id          INT AUTO_INCREMENT PRIMARY KEY,
@@ -61,3 +54,10 @@ if (!mysqli_query($conn, $create_table_sql)) {
     header('Location: login.php?err=priv&detail=' . $errmsg);
     exit;
 }
+
+// Add indexes if they don't exist. The @ suppresses the harmless
+// "Duplicate key name" error on subsequent page loads when they already exist.
+// idx_logged_at  — used by ORDER BY logged_at DESC on every DataTables request
+// idx_device_host — used by the device_host filter and per-device GROUP BY
+@mysqli_query($conn, "ALTER TABLE `" . APP_TABLE_NAME . "` ADD INDEX `idx_logged_at` (logged_at)");
+@mysqli_query($conn, "ALTER TABLE `" . APP_TABLE_NAME . "` ADD INDEX `idx_device_host` (device_host)");

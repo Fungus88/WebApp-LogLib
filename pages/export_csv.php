@@ -1,44 +1,38 @@
 <?php
 // pages/export_csv.php — Stream netm_logs rows as a CSV download.
-// Included by index.php BEFORE any HTML output; exits after streaming.
+// Included by index.php before any HTML output; exits after streaming.
 // $conn is available from inc/db.php (included by index.php).
 
-// --- Read & sanitize GET filter params (same as logs.php) ---
-$f_device = $_GET['device_host'] ?? '';
-$f_event  = $_GET['event_type']  ?? '';
-$f_from   = $_GET['date_from']   ?? '';
-$f_to     = $_GET['date_to']     ?? '';
+require_once __DIR__ . '/../inc/helpers.php';
 
-$where_parts = [];
+$filter  = build_log_where($_GET);
+$where   = $filter['sql'];
+$values  = $filter['values'];
+$types   = $filter['types'];
 
-if ($f_device !== '') {
-    $safe = mysqli_real_escape_string($conn, $f_device);
-    $where_parts[] = "device_host = '$safe'";
-}
-if ($f_event !== '') {
-    $safe = mysqli_real_escape_string($conn, $f_event);
-    $where_parts[] = "event_type = '$safe'";
-}
-if ($f_from !== '' && preg_match('/^\d{4}-\d{2}-\d{2}$/', $f_from)) {
-    $where_parts[] = "logged_at >= '$f_from 00:00:00'";
-}
-if ($f_to !== '' && preg_match('/^\d{4}-\d{2}-\d{2}$/', $f_to)) {
-    $where_parts[] = "logged_at <= '$f_to 23:59:59'";
-}
+$col_names = ['id', 'logged_at', 'device_host', 'event_type', 'command', 'message', 'created_at'];
+$select    = "SELECT id, logged_at, device_host, event_type, command, message, created_at
+              FROM netm_logs";
+$suffix    = "ORDER BY logged_at ASC";
 
-$where_sql = $where_parts ? ('WHERE ' . implode(' AND ', $where_parts)) : '';
+// Always use exec_prepared_select — avoids mysqli_stmt_get_result() which
+// requires mysqlnd and is not reliably available on XAMPP.
+// Pass empty values/types for the no-filter case; the helper handles it cleanly.
+$rows = exec_prepared_select(
+    $conn,
+    "$select $where $suffix",
+    $types,
+    $values,
+    $col_names
+);
 
-$sql = "SELECT id, logged_at, device_host, event_type, command, message, created_at
-        FROM netm_logs $where_sql ORDER BY logged_at ASC";
-
-$result = mysqli_query($conn, $sql);
-if (!$result) {
+if ($rows === false) {
     http_response_code(500);
     echo 'Query failed: ' . htmlspecialchars(mysqli_error($conn));
     exit;
 }
 
-// --- Stream CSV ---
+// ── Stream CSV ────────────────────────────────────────────────────────────────
 $filename = 'netm_logs_' . date('Y-m-d_His') . '.csv';
 
 header('Content-Type: text/csv; charset=UTF-8');
@@ -51,11 +45,9 @@ $out = fopen('php://output', 'w');
 // UTF-8 BOM for Excel compatibility
 fwrite($out, "\xEF\xBB\xBF");
 
-// Header row
-fputcsv($out, ['id', 'logged_at', 'device_host', 'event_type', 'command', 'message', 'created_at']);
+fputcsv($out, $col_names);
 
-// Data rows
-while ($row = mysqli_fetch_assoc($result)) {
+foreach ($rows as $row) {
     fputcsv($out, [
         $row['id'],
         $row['logged_at'],
@@ -68,4 +60,3 @@ while ($row = mysqli_fetch_assoc($result)) {
 }
 
 fclose($out);
-mysqli_free_result($result);

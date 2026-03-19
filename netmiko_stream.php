@@ -1,10 +1,10 @@
 <?php
-ini_set('display_errors', 0); // prevent PHP HTML errors from breaking the SSE stream
-set_time_limit(0);            // no PHP timeout — netm.py can run longer than 30 s
-ignore_user_abort(true);      // keep running even if the browser tab is closed
+// netmiko_stream.php — SSE endpoint that streams netm.py output to the browser.
+ini_set('display_errors', 0);
+set_time_limit(0);
+ignore_user_abort(true);
 session_start();
 
-// SSE headers — must be set before any output
 header('Content-Type: text/event-stream');
 header('Cache-Control: no-cache');
 header('X-Accel-Buffering: no');
@@ -16,7 +16,6 @@ if (empty($_SESSION['db_user']) || empty($_SESSION['netm_host'])) {
     exit;
 }
 
-// Flush any existing output buffers
 while (ob_get_level()) {
     ob_end_clean();
 }
@@ -29,17 +28,21 @@ $secret      = $_SESSION['netm_secret'];
 $python      = $_SESSION['netm_python']      ?? 'python3';
 $device_type = $_SESSION['netm_device_type'] ?? 'cisco_ios';
 $timeout     = (int)($_SESSION['netm_timeout'] ?? 15);
+$db_host     = $_SESSION['db_host'];
+$db_user     = $_SESSION['db_user'];
+$db_pass     = $_SESSION['db_pass'];
+$db_name     = $_SESSION['db_name'];
 
-$db_host = $_SESSION['db_host'];
-$db_user = $_SESSION['db_user'];
-$db_pass = $_SESSION['db_pass'];
-$db_name = $_SESSION['db_name'];
-
-// Release session lock before the long-running process starts.
-// Other browser tabs must not hang waiting for it.
 session_write_close();
 
-$cwd = __DIR__;
+$cwd    = __DIR__;
+$script = $cwd . DIRECTORY_SEPARATOR . 'netm.py';
+
+if (!is_file($script)) {
+    echo "event: run-error\ndata: \"netm.py not found in " . json_encode($cwd) . "\"\n\n";
+    flush();
+    exit;
+}
 
 $env = array_merge((array)getenv(), [
     'DEVICE_HOST'    => $host,
@@ -60,53 +63,71 @@ $descriptors = [
     2 => ['pipe', 'w'],
 ];
 
-// Python executable is set by the user in the credential form and stored in session.
-$script = $cwd . DIRECTORY_SEPARATOR . 'netm.py';
-$proc   = proc_open($python . ' ' . escapeshellarg($script), $descriptors, $pipes, $cwd, $env);
+$proc = proc_open($python . ' ' . escapeshellarg($script), $descriptors, $pipes, $cwd, $env);
 
 if (!is_resource($proc)) {
-    echo "event: run-error\ndata: \"Failed to start Python. Check the executable path in Advanced settings.\"\n\n";
+    echo "event: run-error\ndata: \"Failed to start netm.py. Make sure Python is installed and in your PATH.\"\n\n";
     flush();
     exit;
 }
 
 fclose($pipes[0]);
-
-// Set non-blocking mode on stdout and stderr
 stream_set_blocking($pipes[1], false);
 stream_set_blocking($pipes[2], false);
 
-// Read both streams until process exits
+// ── Max runtime cap ───────────────────────────────────────────────────────────
+// Prevents a hung SSH handshake or unresponsive device from holding a PHP
+// process open indefinitely. Without this, set_time_limit(0) above means the
+// process can run forever. Five minutes is generous for any legitimate run.
+const MAX_RUNTIME_SECONDS = 300;
+$start_time     = time();
 $last_heartbeat = time();
+
 while (true) {
     $status = proc_get_status($proc);
 
-    // Send a keepalive SSE comment every 15 s so the browser doesn't time out
-    // during slow operations (SSH handshake, large command output).
+    // ── Keepalive comment every 15 s so the browser EventSource doesn't time out
     if (time() - $last_heartbeat >= 15) {
         echo ": keepalive\n\n";
         flush();
         $last_heartbeat = time();
     }
 
-    // Read available lines from stdout
+    // ── Max runtime guard
+    if (time() - $start_time >= MAX_RUNTIME_SECONDS) {
+        $msg = '[timeout] Maximum runtime of ' . MAX_RUNTIME_SECONDS . 's reached — process terminated.';
+        echo 'data: ' . json_encode($msg) . "\n\n";
+        flush();
+        proc_terminate($proc);
+        // Drain pipes so the process can exit cleanly
+        stream_set_blocking($pipes[1], true);
+        stream_set_blocking($pipes[2], true);
+        while (($line = fgets($pipes[1])) !== false) {} // discard
+        while (($line = fgets($pipes[2])) !== false) {} // discard
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        proc_close($proc);
+        echo "event: done\ndata: 1\n\n";
+        flush();
+        exit;
+    }
+
+    // ── Drain stdout
     while (($line = fgets($pipes[1])) !== false) {
         echo 'data: ' . json_encode(rtrim($line)) . "\n\n";
         flush();
     }
 
-    // Read available lines from stderr
+    // ── Drain stderr
     while (($line = fgets($pipes[2])) !== false) {
         echo 'data: ' . json_encode('[stderr] ' . rtrim($line)) . "\n\n";
         flush();
     }
 
     if (!$status['running']) {
-        // Capture the real exit code now — proc_get_status() has already reaped
-        // the process via waitpid(), so proc_close() will return -1 afterwards.
         $exit_code = $status['exitcode'];
 
-        // Drain any remaining output after process exits
+        // Drain any final output after the process exits
         stream_set_blocking($pipes[1], true);
         stream_set_blocking($pipes[2], true);
         while (($line = fgets($pipes[1])) !== false) {
@@ -125,8 +146,8 @@ while (true) {
 
 fclose($pipes[1]);
 fclose($pipes[2]);
-proc_close($proc); // cleanup only — exit code already captured above
+proc_close($proc);
 
-echo 'event: done' . "\n";
+echo "event: done\n";
 echo 'data: ' . $exit_code . "\n\n";
 flush();

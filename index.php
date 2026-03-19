@@ -8,9 +8,10 @@ if (empty($_SESSION['db_user'])) {
 }
 
 require_once 'inc/db.php';
+require_once 'inc/helpers.php';
 
 $page = $_GET['page'] ?? 'dashboard';
-$allowed_pages = ['dashboard', 'logs', 'export_csv', 'netmiko'];
+$allowed_pages = ['dashboard', 'logs', 'export_csv', 'netmiko', 'system'];
 if (!in_array($page, $allowed_pages, true)) {
     $page = 'dashboard';
 }
@@ -21,10 +22,21 @@ if ($page === 'export_csv') {
     exit;
 }
 
+// ── Quick PHP/file checks — instant, no subprocess, used for sidebar badge ────
+// Python package checks are slow and only run on the system page itself.
+$sys_issues = 0;
+if (!extension_loaded('mysqli'))           $sys_issues++;
+if (!function_exists('proc_open'))         $sys_issues++;
+$_py_files = ['netm.py', 'netmiko_cmd.py', 'netmiko_test_conn.py'];
+foreach ($_py_files as $_f) {
+    if (!file_exists(__DIR__ . DIRECTORY_SEPARATOR . $_f)) $sys_issues++;
+}
+
 $nav_items = [
     'dashboard' => ['icon' => 'fa-gauge-high',     'label' => 'Dashboard'],
     'logs'      => ['icon' => 'fa-list-ul',         'label' => 'Logs'],
     'netmiko'   => ['icon' => 'fa-play-circle',     'label' => 'Run Netmiko'],
+    'system'    => ['icon' => 'fa-stethoscope',     'label' => 'System Status'],
 ];
 ?>
 <!DOCTYPE html>
@@ -40,6 +52,12 @@ $nav_items = [
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css">
     <!-- DataTables + BS5 -->
     <link rel="stylesheet" href="https://cdn.datatables.net/2.0.8/css/dataTables.bootstrap5.min.css">
+
+    <!-- jQuery, Bootstrap JS, DataTables — loaded in head so page includes can use $ immediately -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+    <script src="https://cdn.datatables.net/2.0.8/js/dataTables.min.js"></script>
+    <script src="https://cdn.datatables.net/2.0.8/js/dataTables.bootstrap5.min.js"></script>
 
     <style>
         body { background: #f8f9fa; }
@@ -120,6 +138,9 @@ $nav_items = [
                class="nav-link <?= ($page === $key) ? 'active' : '' ?>">
                 <i class="fa-solid <?= $item['icon'] ?>"></i>
                 <?= $item['label'] ?>
+                <?php if ($key === 'system' && $sys_issues > 0): ?>
+                    <span class="badge bg-danger ms-auto"><?= $sys_issues ?></span>
+                <?php endif; ?>
             </a>
         </li>
         <?php endforeach; ?>
@@ -151,14 +172,6 @@ $nav_items = [
         <?php include "pages/{$page}.php"; ?>
     </div>
 </div>
-
-<!-- jQuery -->
-<script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js"></script>
-<!-- Bootstrap 5 JS bundle -->
-<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
-<!-- DataTables + BS5 -->
-<script src="https://cdn.datatables.net/2.0.8/js/dataTables.min.js"></script>
-<script src="https://cdn.datatables.net/2.0.8/js/dataTables.bootstrap5.min.js"></script>
 
 <script>
 // Sidebar toggle for mobile

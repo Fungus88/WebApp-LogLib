@@ -1,29 +1,33 @@
 <?php
-// pages/dashboard.php — Per-device stats & summary dashboard
-// $conn is available from inc/db.php (included by index.php)
+// pages/dashboard.php — Per-device stats, event type breakdown, 30-day activity chart.
+// $conn is available from inc/db.php (included by index.php).
 
-// --- Stat card queries ---
+require_once __DIR__ . '/../inc/helpers.php';
+
+// ── Stat cards — single query instead of four ─────────────────────────────────
+// All four values come from one round-trip to MariaDB.
 $total_rows    = 0;
 $total_devices = 0;
 $total_errors  = 0;
 $latest_log    = 'N/A';
 
-$r = mysqli_query($conn, "SELECT COUNT(*) AS cnt FROM netm_logs");
-if ($r) { $total_rows = (int) mysqli_fetch_assoc($r)['cnt']; }
-
-$r = mysqli_query($conn, "SELECT COUNT(DISTINCT device_host) AS cnt FROM netm_logs WHERE device_host IS NOT NULL");
-if ($r) { $total_devices = (int) mysqli_fetch_assoc($r)['cnt']; }
-
-$r = mysqli_query($conn, "SELECT COUNT(*) AS cnt FROM netm_logs WHERE event_type = 'ERROR'");
-if ($r) { $total_errors = (int) mysqli_fetch_assoc($r)['cnt']; }
-
-$r = mysqli_query($conn, "SELECT MAX(logged_at) AS latest FROM netm_logs");
+$r = mysqli_query($conn, "
+    SELECT
+        COUNT(*)                                                AS total_rows,
+        COUNT(DISTINCT device_host)                            AS total_devices,
+        SUM(CASE WHEN event_type = 'ERROR' THEN 1 ELSE 0 END) AS total_errors,
+        MAX(logged_at)                                         AS latest_log
+    FROM netm_logs
+");
 if ($r) {
-    $val = mysqli_fetch_assoc($r)['latest'];
-    $latest_log = $val ? htmlspecialchars($val) : 'N/A';
+    $row           = mysqli_fetch_assoc($r);
+    $total_rows    = (int)$row['total_rows'];
+    $total_devices = (int)$row['total_devices'];
+    $total_errors  = (int)$row['total_errors'];
+    $latest_log    = $row['latest_log'] ? htmlspecialchars($row['latest_log']) : 'N/A';
 }
 
-// --- Per-device breakdown ---
+// ── Per-device breakdown ──────────────────────────────────────────────────────
 $device_rows = [];
 $r = mysqli_query($conn, "
     SELECT
@@ -36,39 +40,46 @@ $r = mysqli_query($conn, "
     GROUP BY device_host
     ORDER BY last_seen DESC
 ");
-if ($r) {
-    while ($row = mysqli_fetch_assoc($r)) {
-        $device_rows[] = $row;
-    }
-}
+if ($r) { while ($row = mysqli_fetch_assoc($r)) { $device_rows[] = $row; } }
 
-// --- Event-type breakdown ---
+// ── Event-type breakdown ──────────────────────────────────────────────────────
 $event_types = [];
 $r = mysqli_query($conn, "
-    SELECT
-        COALESCE(event_type, 'UNKNOWN') AS event_type,
-        COUNT(*) AS cnt
+    SELECT COALESCE(event_type, 'UNKNOWN') AS event_type, COUNT(*) AS cnt
     FROM netm_logs
     GROUP BY event_type
     ORDER BY cnt DESC
 ");
+if ($r) { while ($row = mysqli_fetch_assoc($r)) { $event_types[] = $row; } }
+
+// ── 30-day activity chart data ────────────────────────────────────────────────
+$daily_raw = [];
+$r = mysqli_query($conn, "
+    SELECT
+        DATE(logged_at) AS day,
+        SUM(CASE WHEN event_type = 'ERROR' THEN 1 ELSE 0 END)  AS errors,
+        SUM(CASE WHEN event_type != 'ERROR' THEN 1 ELSE 0 END) AS others
+    FROM netm_logs
+    WHERE logged_at >= DATE_SUB(CURDATE(), INTERVAL 29 DAY)
+    GROUP BY DATE(logged_at)
+    ORDER BY day ASC
+");
 if ($r) {
     while ($row = mysqli_fetch_assoc($r)) {
-        $event_types[] = $row;
+        $daily_raw[$row['day']] = [(int)$row['errors'], (int)$row['others']];
     }
 }
 
-// Badge colour per event type — switch used for PHP 7.x compatibility (no match())
-function event_badge($type) {
-    switch (strtoupper($type)) {
-        case 'ERROR':   return 'danger';
-        case 'WARNING':
-        case 'WARN':    return 'warning';
-        case 'INFO':    return 'info';
-        case 'DEBUG':   return 'secondary';
-        case 'SUCCESS': return 'success';
-        default:        return 'dark';
-    }
+$chart_labels = [];
+$chart_errors = [];
+$chart_others = [];
+for ($i = 29; $i >= 0; $i--) {
+    // Store the timestamp once — used for both the array key and the label
+    $ts             = strtotime("-$i days");
+    $day            = date('Y-m-d', $ts);
+    $chart_labels[] = date('M j', $ts);
+    $chart_errors[] = $daily_raw[$day][0] ?? 0;
+    $chart_others[] = $daily_raw[$day][1] ?? 0;
 }
 ?>
 
@@ -76,10 +87,10 @@ function event_badge($type) {
 <div class="row g-3 mb-4">
     <?php
     $cards = [
-        ['icon' => 'fa-table-list',    'color' => 'primary',   'value' => number_format($total_rows),    'label' => 'Total Log Entries'],
-        ['icon' => 'fa-server',         'color' => 'success',   'value' => number_format($total_devices), 'label' => 'Distinct Devices'],
-        ['icon' => 'fa-circle-xmark',   'color' => 'danger',    'value' => number_format($total_errors),  'label' => 'Total Errors'],
-        ['icon' => 'fa-clock-rotate-left','color'=>'warning',   'value' => $latest_log,                   'label' => 'Latest Log Timestamp'],
+        ['icon' => 'fa-table-list',       'color' => 'primary', 'value' => number_format($total_rows),    'label' => 'Total Log Entries'],
+        ['icon' => 'fa-server',            'color' => 'success', 'value' => number_format($total_devices), 'label' => 'Distinct Devices'],
+        ['icon' => 'fa-circle-xmark',      'color' => 'danger',  'value' => number_format($total_errors),  'label' => 'Total Errors'],
+        ['icon' => 'fa-clock-rotate-left', 'color' => 'warning', 'value' => $latest_log,                   'label' => 'Latest Log Timestamp'],
     ];
     foreach ($cards as $c): ?>
     <div class="col-sm-6 col-xl-3">
@@ -96,6 +107,26 @@ function event_badge($type) {
         </div>
     </div>
     <?php endforeach; ?>
+</div>
+
+<!-- 30-day activity chart -->
+<div class="row g-3 mb-4">
+    <div class="col-12">
+        <div class="card border-0 shadow-sm">
+            <div class="card-header bg-white fw-semibold py-3 d-flex align-items-center gap-2">
+                <i class="fa-solid fa-chart-column text-primary"></i>
+                Activity — Last 30 Days
+                <span class="text-muted fw-normal small ms-1">(errors highlighted)</span>
+            </div>
+            <div class="card-body" style="height:220px; position:relative;">
+                <?php if (array_sum($chart_errors) + array_sum($chart_others) === 0): ?>
+                    <p class="text-muted mb-0 mt-3">No data in the last 30 days.</p>
+                <?php else: ?>
+                    <canvas id="activityChart"></canvas>
+                <?php endif; ?>
+            </div>
+        </div>
+    </div>
 </div>
 
 <div class="row g-3">
@@ -174,12 +205,66 @@ function event_badge($type) {
     </div>
 </div>
 
+<!-- Chart.js loaded only on dashboard — no need to ship it on every page -->
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+<script>
+(function () {
+    var canvas = document.getElementById('activityChart');
+    if (!canvas) return;
+
+    new Chart(canvas, {
+        type: 'bar',
+        data: {
+            labels: <?= json_encode($chart_labels) ?>,
+            datasets: [
+                {
+                    label:           'Errors',
+                    data:            <?= json_encode($chart_errors) ?>,
+                    backgroundColor: 'rgba(220, 53, 69, 0.85)',
+                    stack:           'events',
+                },
+                {
+                    label:           'Other Events',
+                    data:            <?= json_encode($chart_others) ?>,
+                    backgroundColor: 'rgba(13, 110, 253, 0.40)',
+                    stack:           'events',
+                },
+            ],
+        },
+        options: {
+            responsive:          true,
+            maintainAspectRatio: false,
+            plugins: {
+                legend: { position: 'top' },
+                tooltip: {
+                    callbacks: {
+                        footer: function (items) {
+                            var total = items.reduce(function (s, i) { return s + i.parsed.y; }, 0);
+                            return 'Total: ' + total;
+                        },
+                    },
+                },
+            },
+            scales: {
+                x: { stacked: true, grid: { display: false } },
+                y: {
+                    stacked:      true,
+                    beginAtZero:  true,
+                    // stepSize: 1 replaces the deprecated ticks.precision: 0 (Chart.js 4+)
+                    ticks:        { stepSize: 1 },
+                },
+            },
+        },
+    });
+})();
+</script>
+
 <script>
 $(document).ready(function () {
     if ($('#deviceTable').length && $('#deviceTable tbody tr').length > 5) {
         $('#deviceTable').DataTable({
             pageLength: 10,
-            order: [[4, 'desc']],
+            order:      [[4, 'desc']],
         });
     }
 });

@@ -1,3 +1,17 @@
+"""
+netm.py — Connect to a network device via Netmiko, run show commands, log output.
+
+Device and DB credentials are injected entirely via environment variables by
+netmiko_stream.php — nothing is hard-coded here.
+
+Configuring which commands to run
+----------------------------------
+Set the SHOW_COMMANDS environment variable to a comma-separated list:
+
+    SHOW_COMMANDS="show ip interface brief,show version"
+
+If the variable is absent or empty, the default four commands are used.
+"""
 import os
 import sys
 from datetime import datetime
@@ -14,11 +28,19 @@ except ImportError:
     print("[ERROR] netmiko is not installed. Run: pip install netmiko", flush=True)
     sys.exit(1)
 
-# Script-relative log file path
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-log_file = os.path.join(SCRIPT_DIR, "ios_readonly.log")
+# ── Warn early if DB logging will be silently skipped ────────────────────────
+if not _mysql_available:
+    print(
+        "[WARNING] mysql-connector-python is not installed — output will not be "
+        "saved to the database. Run: pip install mysql-connector-python",
+        flush=True,
+    )
 
-# Device credentials via env vars (injected by netmiko_stream.php)
+# ── Script-relative flat-file log (fallback when DB is unavailable) ──────────
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+log_file   = os.path.join(SCRIPT_DIR, "ios_readonly.log")
+
+# ── Device credentials (injected by netmiko_stream.php) ─────────────────────
 device = {
     "device_type": os.environ.get("DEVICE_TYPE",    "cisco_ios"),
     "host":        os.environ.get("DEVICE_HOST",    "192.168.1.1"),
@@ -28,7 +50,7 @@ device = {
     "timeout":     int(os.environ.get("DEVICE_TIMEOUT", "15")),
 }
 
-# DB credentials via env vars (injected by netmiko_stream.php from the web session)
+# ── DB credentials (injected by netmiko_stream.php) ─────────────────────────
 DB_CONFIG = {
     "host":     os.environ.get("DB_HOST", "localhost"),
     "user":     os.environ.get("DB_USER", "root"),
@@ -36,9 +58,24 @@ DB_CONFIG = {
     "database": os.environ.get("DB_NAME", "netm_logs_db"),
 }
 
+# ── Configurable command list ────────────────────────────────────────────────
+_DEFAULT_COMMANDS = [
+    "show ip interface brief",
+    "show running-config",
+    "show version",
+    "show logging",
+]
+
+_env_cmds     = os.environ.get("SHOW_COMMANDS", "").strip()
+show_commands = (
+    [c.strip() for c in _env_cmds.split(",") if c.strip()]
+    if _env_cmds
+    else _DEFAULT_COMMANDS
+)
+
 
 def write_log(message):
-    """Write a timestamped line to the local flat log (fallback)."""
+    """Append a timestamped line to the local flat log."""
     with open(log_file, "a") as f:
         f.write(f"{datetime.now()} - {message}\n")
 
@@ -64,48 +101,23 @@ def db_log(conn, cursor, event_type, message, command=None):
     conn.commit()
 
 
-# Commands to run per device type
-SHOW_COMMANDS = {
-    'cisco_ios':     ['show ip interface brief', 'show version', 'show running-config', 'show logging'],
-    'cisco_xr':      ['show interfaces brief',   'show version', 'show running-config', 'show logging'],
-    'cisco_nxos':    ['show interface brief',     'show version', 'show running-config', 'show logging'],
-    'cisco_asa':     ['show interface',           'show version', 'show running-config', 'show logging'],
-    'juniper_junos': ['show interfaces terse',    'show version', 'show configuration',  'show log messages'],
-    'arista_eos':    ['show ip interface brief',  'show version', 'show running-config', 'show logging'],
-    'hp_procurve':   ['show interfaces brief',    'show version', 'show running-config'],
-    'linux':         ['ip addr show', 'uname -a', 'uptime', 'df -h'],
-}
-
-# Devices that do not use an enable/privilege-exec mode
-NO_ENABLE = {'linux', 'juniper_junos'}
-
 conn   = db_connect()
 cursor = conn.cursor() if conn else None
 
-# Initialise to None so the finally block can safely check whether a
-# connection was ever established before trying to close it.
 connection = None
 
 try:
-    print(f"Connecting to {device['host']} ({device['device_type']})...", flush=True)
+    print(f"Connecting to {device['host']}...", flush=True)
     connection = ConnectHandler(**device)
+    connection.enable()
 
-    if device['device_type'] not in NO_ENABLE:
-        try:
-            connection.enable()
-        except Exception:
-            pass  # Device may not require enable mode
-
-    db_log(conn, cursor, "INFO", "Connected successfully")
+    write_log("Sikeres csatlakozás")
+    db_log(conn, cursor, "INFO", "Sikeres csatlakozás")
     print("Connected.", flush=True)
 
-    show_commands = SHOW_COMMANDS.get(
-        device['device_type'],
-        ['show version', 'show interfaces']   # fallback for unknown types
-    )
-
     for cmd in show_commands:
-        db_log(conn, cursor, "COMMAND", f"Running: {cmd}", command=cmd)
+        write_log(f"Parancs futtatva: {cmd}")
+        db_log(conn, cursor, "COMMAND", f"Parancs futtatva: {cmd}", command=cmd)
         print(f"\n--- {cmd} ---", flush=True)
 
         output = connection.send_command(cmd)
@@ -113,23 +125,21 @@ try:
         db_log(conn, cursor, "OUTPUT", output, command=cmd)
         print(output, flush=True)
 
-    # Clean disconnect — set to None so the finally block skips it
     connection.disconnect()
     connection = None
 
-    db_log(conn, cursor, "INFO", "Session closed")
+    write_log("Kapcsolat bontva")
+    db_log(conn, cursor, "INFO", "Kapcsolat bontva")
     print("\nSession closed.", flush=True)
 
 except Exception as e:
-    error_msg = f"Error: {str(e)}"
+    error_msg = f"Hiba történt: {str(e)}"
     write_log(error_msg)
     db_log(conn, cursor, "ERROR", error_msg)
     print(f"[ERROR] {e}", flush=True)
     sys.exit(1)
 
 finally:
-    # If an exception occurred after the SSH connection was established,
-    # connection is still set — close it to avoid leaving the session open.
     if connection:
         try:
             connection.disconnect()
